@@ -1,0 +1,3 @@
+c3d1e0a5e578064dbff030b699a36172da1e80d4de2d43e4cd0d9bcb588097a7  931-net-airoha-fix-wan-ipv6-pppoe-flow-offload.patch
+160488ba91fa2682b5d88f15efc9a4d5b3afff9e1f8110ded7ea151cf3fed05e  932-net-airoha-ppe-support-bridge-fdb-port-offload.patch
+caed0a82c35b0fa8fc036a9da87b71f75f33e423bc2adf0f2a55c07df0fbd236  933-net-airoha-program-an7581-ipv6-route-source-mac.patch

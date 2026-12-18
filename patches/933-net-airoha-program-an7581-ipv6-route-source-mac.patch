@@ -1,0 +1,490 @@
+Subject: [PATCH] net: airoha: program AN7581 IPv6 route source MAC slots
+
+AN7581 routed IPv6 FOEs encode the PPPoE session and an index into
+UPDMEM, rather than an inline source MAC. A PON service VLAN or a LAN
+bridge can have a different address from the GDM netdev. Give each
+active routed MAC an independently referenced slot and program both PPE
+banks. Leave a flow in software when no independent slot is available.
+
+Account for IPv6 5-tuple offers, enqueue, UNB callbacks and commits in
+debugfs so that a failed enqueue or SRAM write can be distinguished
+from an entry which never hit the bind threshold. Publish a hash only
+after a successful FOE commit. Resolve bridge-master redirects under
+RCU using the bridge forwarding path so policy and VLAN lookup agree
+with netfilter without assuming RTNL in the offload worker.
+
+Based on testing by Yaoming Chen on AN7581 and the per-MAC slot approach
+from Pavel Bragin's BE5000 OpenWrt build.
+Link: https://lists.openwall.net/netdev/2026/10/12/112
+Link: https://github.com/pabragin/xiaomi-be5000-openwrt/releases/tag/be5000-openwrt-20261105
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index fddbe36..cf27bdb 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -309,6 +309,9 @@ enum {
+ 
+ #define AIROHA_FOE_MAC_SMAC_ID		GENMASK(20, 16)
+ #define AIROHA_FOE_MAC_PPPOE_ID		GENMASK(15, 0)
++/* Slots 1-4 hold GDM addresses. Keep the existing 0xf sentinel reserved. */
++#define AIROHA_PPE_SMAC_FIRST		5
++#define AIROHA_PPE_SMAC_END		15
+ 
+ #define AIROHA_FOE_MAC_WDMA_QOS		GENMASK(15, 12)
+ #define AIROHA_FOE_MAC_WDMA_BAND	BIT(11)
+@@ -573,6 +576,8 @@ struct airoha_flow_table_entry {
+ 	 */
+ 	struct airoha_gdm_dev *egress_dev;
+ 	struct list_head gc_node;
++	u8 smac_id;
++	bool smac_pinned;
+ 
+ 	/* Must be last --ends in a flexible-array member. */
+ 	struct airoha_foe_entry data;
+@@ -733,6 +738,18 @@ struct airoha_ppe {
+ 	struct airoha_foe_stats *foe_stats;
+ 	dma_addr_t foe_stats_dma;
+ 
++	/* Dynamic AN7581 IPv6 source MAC slots, under flow_offload_mutex. */
++	struct {
++		u8 addr[ETH_ALEN];
++		unsigned int users;
++	} smac[AIROHA_PPE_SMAC_END - AIROHA_PPE_SMAC_FIRST];
++
++	atomic64_t ipv6_offered;
++	atomic64_t ipv6_queued;
++	atomic64_t ipv6_unbind;
++	atomic64_t ipv6_bind;
++	atomic64_t ipv6_bind_error;
++
+ 	struct dentry *debugfs_dir;
+ };
+ 
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index 73ee712..364f4fc 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -4,9 +4,6 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ 
+-#if IS_ENABLED(CONFIG_BRIDGE)
+-#include <linux/if_bridge.h>
+-#endif
+ #include <linux/airoha-eth.h>
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
+@@ -25,6 +22,7 @@
+  */
+ DEFINE_MUTEX(flow_offload_mutex);
+ static DEFINE_SPINLOCK(ppe_lock);
++static DEFINE_SPINLOCK(ppe_smac_lock);
+ 
+ static const struct rhashtable_params airoha_flow_table_params = {
+ 	.head_offset = offsetof(struct airoha_flow_table_entry, node),
+@@ -425,6 +423,96 @@ static int airoha_ppe_pon_select_flow(struct airoha_gdm_dev *dev,
+ 	return 0;
+ }
+ 
++static void airoha_ppe_write_smac(struct airoha_eth *eth, unsigned int bank,
++				  u8 index, const u8 *addr)
++{
++	u32 ctrl = FIELD_PREP(PPE_UPDMEM_ADDR_MASK, index) |
++		   PPE_UPDMEM_WR_MASK | PPE_UPDMEM_REQ_MASK;
++
++	airoha_fe_wr(eth, REG_UPDMEM_DATA(bank), get_unaligned_be32(addr + 2));
++	airoha_fe_wr(eth, REG_UPDMEM_CTRL(bank), ctrl);
++	airoha_fe_wr(eth, REG_UPDMEM_DATA(bank), get_unaligned_be16(addr));
++	airoha_fe_wr(eth, REG_UPDMEM_CTRL(bank),
++		     ctrl | FIELD_PREP(PPE_UPDMEM_OFFSET_MASK, 1));
++}
++
++static int airoha_ppe_smac_get(struct airoha_ppe *ppe, const u8 *addr)
++{
++	int free = -1;
++	unsigned int i;
++
++	lockdep_assert_held(&flow_offload_mutex);
++
++	for (i = 0; i < ARRAY_SIZE(ppe->smac); i++) {
++		if (!ppe->smac[i].users) {
++			if (free < 0)
++				free = i;
++		} else if (ether_addr_equal(ppe->smac[i].addr, addr)) {
++			ppe->smac[i].users++;
++			return i + AIROHA_PPE_SMAC_FIRST;
++		}
++	}
++
++	if (free < 0)
++		return -ENOSPC;
++
++	/* Either PPE can learn a routed tuple. Program the same slot in
++	 * both banks before adding the flow to the software lookup table.
++	 */
++	spin_lock_bh(&ppe_smac_lock);
++	for (i = 0; i < ppe->eth->soc->num_ppe; i++)
++		airoha_ppe_write_smac(ppe->eth, i,
++				      free + AIROHA_PPE_SMAC_FIRST, addr);
++	spin_unlock_bh(&ppe_smac_lock);
++
++	ether_addr_copy(ppe->smac[free].addr, addr);
++	ppe->smac[free].users = 1;
++
++	return free + AIROHA_PPE_SMAC_FIRST;
++}
++
++static void airoha_ppe_smac_put(struct airoha_ppe *ppe,
++				struct airoha_flow_table_entry *e)
++{
++	lockdep_assert_held(&flow_offload_mutex);
++
++	if (e->smac_id && !e->smac_pinned)
++		ppe->smac[e->smac_id - AIROHA_PPE_SMAC_FIRST].users--;
++}
++
++/* FLOW_CLS_REPLACE runs in the netfilter workqueue without RTNL. Use
++ * the bridge's forward-path lookup under RCU and hold the resulting port.
++ */
++static struct net_device *
++airoha_ppe_bridge_port(struct net_device *bridge, struct airoha_flow_data *data)
++{
++	struct net_device_path_ctx ctx = { .dev = bridge };
++	struct net_device *port = NULL;
++	struct net_device_path path = {};
++	int i;
++
++	if (!bridge->netdev_ops->ndo_fill_forward_path)
++		return NULL;
++
++	for (i = 0; i < data->vlan.num; i++) {
++		ctx.vlan[i].id = data->vlan.hdr[i].id;
++		ctx.vlan[i].proto = data->vlan.hdr[i].proto;
++	}
++	ctx.num_vlans = data->vlan.num;
++	ether_addr_copy(ctx.daddr, data->eth.h_dest);
++
++	rcu_read_lock();
++	if (!bridge->netdev_ops->ndo_fill_forward_path(&ctx, &path) &&
++	    path.type == DEV_PATH_BRIDGE && ctx.dev && ctx.dev != bridge &&
++	    ctx.num_vlans == data->vlan.num) {
++		port = (struct net_device *)ctx.dev;
++		dev_hold(port);
++	}
++	rcu_read_unlock();
++
++	return port;
++}
++
+ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 					struct airoha_foe_entry *hwe,
+ 					struct net_device *netdev, int type,
+@@ -438,20 +526,6 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
+ 	u32 pon_tag = 0;
+ 	u8 smac_id = 0xf;
+ 
+-#if IS_ENABLED(CONFIG_BRIDGE)
+-	if (netdev && netif_is_bridge_master(netdev)) {
+-		struct net_device *slave_dev;
+-		u16 vid = data->vlan.num ? data->vlan.hdr[data->vlan.num - 1].id : 0;
+-
+-		slave_dev = br_fdb_find_port(netdev, data->eth.h_dest, vid);
+-		if (!slave_dev && vid)
+-			slave_dev = br_fdb_find_port(netdev, data->eth.h_dest, 0);
+-
+-		if (slave_dev)
+-			netdev = slave_dev;
+-	}
+-#endif
+-
+ 	dsa_port = airoha_get_dsa_port(&netdev);
+ 	memset(hwe, 0, sizeof(*hwe));
+ 	*egress_dev = NULL;
+@@ -871,7 +945,8 @@ static bool airoha_ppe_foe_compare_entry(struct airoha_flow_table_entry *e,
+ 	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, e->data.ib1);
+ 	int len;
+ 
+-	if ((hwe->ib1 ^ e->data.ib1) & AIROHA_FOE_IB1_BIND_UDP)
++	if ((hwe->ib1 ^ e->data.ib1) &
++	    (AIROHA_FOE_IB1_BIND_PACKET_TYPE | AIROHA_FOE_IB1_BIND_UDP))
+ 		return false;
+ 
+ 	if (type > PPE_PKT_TYPE_IPV4_DSLITE)
+@@ -950,7 +1025,11 @@ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
+ 		e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+ 		e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
+ 					  AIROHA_FOE_STATE_INVALID);
+-		airoha_ppe_foe_commit_entry(ppe, &e->data, e->hash, false);
++		/* If hardware could not invalidate the FOE, keep its SMAC
++		 * slot pinned until the PPE is reset.
++		 */
++		if (airoha_ppe_foe_commit_entry(ppe, &e->data, e->hash, false))
++			e->smac_pinned = true;
+ 		e->hash = 0xffff;
+ 	}
+ 	if (e->type == FLOW_TYPE_L2_SUBFLOW) {
+@@ -984,6 +1063,7 @@ static void airoha_ppe_foe_flow_remove_entry(struct airoha_ppe *ppe,
+ 		airoha_ppe_foe_remove_flow(ppe, e);
+ 
+ 	spin_unlock_bh(&ppe_lock);
++	airoha_ppe_smac_put(ppe, e);
+ }
+ 
+ void airoha_ppe_remove_egress_flows(struct airoha_gdm_dev *dev)
+@@ -1090,9 +1170,9 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 	struct airoha_flow_table_entry *e;
+ 	struct airoha_foe_bridge br = {};
+ 	struct airoha_foe_entry *hwe;
+-	bool commit_done = false;
++	bool commit_done = false, ipv6_5t;
+ 	struct hlist_node *n;
+-	u32 index, state;
++	u32 index, state, type;
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 
+@@ -1104,10 +1184,13 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 	if (state == AIROHA_FOE_STATE_BIND)
+ 		goto unlock;
+ 
++	type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1);
++	ipv6_5t = type == PPE_PKT_TYPE_IPV6_ROUTE_5T;
++	if (ipv6_5t && state == AIROHA_FOE_STATE_UNBIND)
++		atomic64_inc(&ppe->ipv6_unbind);
++
+ 	/* Native L2B uses its learned key, not an IPv4/L4 software hash bucket. */
+-	if (airoha_is_7581(ppe->eth) &&
+-	    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) ==
+-	    PPE_PKT_TYPE_BRIDGE)
++	if (airoha_is_7581(ppe->eth) && type == PPE_PKT_TYPE_BRIDGE)
+ 		goto l2_lookup;
+ 
+ 	index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
+@@ -1124,15 +1207,41 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 		if (!airoha_ppe_foe_compare_entry(e, hwe))
+ 			continue;
+ 
+-		airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan);
++		/* The software flow tracks one hardware slot. Keep a live
++		 * binding when the same tuple is learned on the other PPE.
++		 */
++		if (e->smac_id && e->hash != 0xffff && e->hash != hash) {
++			struct airoha_foe_entry *old;
++
++			old = airoha_ppe_foe_get_entry_locked(ppe, e->hash);
++			if (!old ||
++			    (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, old->ib1) ==
++			     AIROHA_FOE_STATE_BIND &&
++			     airoha_ppe_foe_compare_entry(e, old)))
++				continue;
++
++			e->hash = 0xffff;
++		}
++
++		if (airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan)) {
++			if (ipv6_5t)
++				atomic64_inc(&ppe->ipv6_bind_error);
++			e->smac_pinned = true;
++			continue;
++		}
++
+ 		commit_done = true;
+ 		e->hash = hash;
++		if (ipv6_5t) {
++			atomic64_inc(&ppe->ipv6_bind);
++			break;
++		}
+ 	}
+ 
+ 	if (commit_done)
+ 		goto unlock;
+ 
+-	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) != PPE_PKT_TYPE_BRIDGE)
++	if (type != PPE_PKT_TYPE_BRIDGE)
+ 		goto unlock;
+ 
+ l2_lookup:
+@@ -1283,10 +1392,11 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 					   struct flow_cls_offload *f)
+ {
+ 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
++	struct airoha_ppe *ppe = eth->ppe;
+ 	struct airoha_flow_table_entry *e;
+ 	struct airoha_gdm_dev *egress_dev;
+ 	struct airoha_flow_data data = {};
+-	struct net_device *odev = NULL;
++	struct net_device *bridge_port = NULL, *odev = NULL;
+ 	struct flow_action_entry *act;
+ 	u8 dsfield = 0, l4proto = 0;
+ 	struct airoha_foe_entry hwe;
+@@ -1346,6 +1456,7 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 		break;
+ 	case FLOW_DISSECTOR_KEY_IPV6_ADDRS:
+ 		offload_type = PPE_PKT_TYPE_IPV6_ROUTE_5T;
++		atomic64_inc(&ppe->ipv6_offered);
+ 		break;
+ 	default:
+ 		return -EOPNOTSUPP;
+@@ -1393,6 +1504,13 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 	    !is_valid_ether_addr(data.eth.h_dest))
+ 		return -EINVAL;
+ 
++	if (odev && netif_is_bridge_master(odev)) {
++		bridge_port = airoha_ppe_bridge_port(odev, &data);
++		if (!bridge_port)
++			return -EOPNOTSUPP;
++		odev = bridge_port;
++	}
++
+ 	err = airoha_ppe_foe_entry_prepare(eth, &hwe, odev, offload_type,
+ 					   &data, l4proto, dsfield,
+ 					   &egress_dev);
+@@ -1401,8 +1519,10 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 		    test_bit(AIROHA_DEV_F_PON, &egress_dev->flags))
+ 			NL_SET_ERR_MSG_MOD(f->common.extack,
+ 					   "PON egress has no unambiguous VLAN/P-bit to GEM mapping");
++		dev_put(bridge_port);
+ 		return err;
+ 	}
++	dev_put(bridge_port);
+ 
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS)) {
+ 		struct flow_match_ports ports;
+@@ -1475,21 +1595,43 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 	INIT_LIST_HEAD(&e->gc_node);
+ 	e->cookie = f->cookie;
+ 	e->egress_dev = egress_dev;
++
++	/* IPv6 FOEs contain a source MAC index and the PPPoE session in
++	 * one word. The routed source can be a PON VLAN or a bridge MAC
++	 * different from the GDM address, or share a GDM with other MACs.
++	 */
++	if (airoha_is_7581(eth) && offload_type == PPE_PKT_TYPE_IPV6_ROUTE_5T &&
++	    egress_dev) {
++		err = airoha_ppe_smac_get(ppe, data.eth.h_source);
++		if (err < 0)
++			goto free_entry;
++
++		e->smac_id = err;
++		hwe.ipv6.l2.src_mac_hi &= ~AIROHA_FOE_MAC_SMAC_ID;
++		hwe.ipv6.l2.src_mac_hi |= FIELD_PREP(AIROHA_FOE_MAC_SMAC_ID,
++						     e->smac_id);
++	}
++
+ 	memcpy(&e->data, &hwe, sizeof(e->data));
+ 
+-	err = airoha_ppe_foe_flow_commit_entry(eth->ppe, e);
+-	if (err)
++	err = airoha_ppe_foe_flow_commit_entry(ppe, e);
++	if (err) {
++		airoha_ppe_smac_put(ppe, e);
+ 		goto free_entry;
++	}
+ 
+ 	err = rhashtable_insert_fast(&eth->flow_table, &e->node,
+ 				     airoha_flow_table_params);
+ 	if (err < 0)
+ 		goto remove_foe_entry;
+ 
++	if (offload_type == PPE_PKT_TYPE_IPV6_ROUTE_5T)
++		atomic64_inc(&ppe->ipv6_queued);
++
+ 	return 0;
+ 
+ remove_foe_entry:
+-	airoha_ppe_foe_flow_remove_entry(eth->ppe, e);
++	airoha_ppe_foe_flow_remove_entry(ppe, e);
+ free_entry:
+ 	kfree(e);
+ 
+@@ -1740,22 +1882,9 @@ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+ 
+ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr)
+ {
+-	struct airoha_gdm_port *port = dev->port;
+-	struct airoha_eth *eth = dev->eth;
+-	u32 val;
+-
+-	val = (addr[2] << 24) | (addr[3] << 16) | (addr[4] << 8) | addr[5];
+-	airoha_fe_wr(eth, REG_UPDMEM_DATA(0), val);
+-	airoha_fe_wr(eth, REG_UPDMEM_CTRL(0),
+-		     FIELD_PREP(PPE_UPDMEM_ADDR_MASK, port->id) |
+-		     PPE_UPDMEM_WR_MASK | PPE_UPDMEM_REQ_MASK);
+-
+-	val = (addr[0] << 8) | addr[1];
+-	airoha_fe_wr(eth, REG_UPDMEM_DATA(0), val);
+-	airoha_fe_wr(eth, REG_UPDMEM_CTRL(0),
+-		     FIELD_PREP(PPE_UPDMEM_ADDR_MASK, port->id) |
+-		     FIELD_PREP(PPE_UPDMEM_OFFSET_MASK, 1) |
+-		     PPE_UPDMEM_WR_MASK | PPE_UPDMEM_REQ_MASK);
++	spin_lock_bh(&ppe_smac_lock);
++	airoha_ppe_write_smac(dev->eth, 0, dev->port->id, addr);
++	spin_unlock_bh(&ppe_smac_lock);
+ }
+ 
+ struct airoha_ppe_dev *airoha_ppe_get_dev(struct device *dev)
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+index 1d4b304..f964ec6 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -163,10 +163,18 @@ static int airoha_ppe_debugfs_foe_show(struct seq_file *m, void *private,
+ 		*((__be16 *)&h_dest[4]) = cpu_to_be16(l2->dest_mac_lo);
+ 		*((__be32 *)h_source) = cpu_to_be32(l2->src_mac_hi);
+ 
+-		seq_printf(m, " eth=%pM->%pM etype=%04x data=%08x"
++		if (ipv6 && state == AIROHA_FOE_STATE_BIND)
++			seq_printf(m, " eth=smac%u->%pM pppoe=%04x",
++				   (u32)FIELD_GET(AIROHA_FOE_MAC_SMAC_ID,
++						  l2->src_mac_hi), h_dest,
++				   (u32)FIELD_GET(AIROHA_FOE_MAC_PPPOE_ID,
++						  l2->src_mac_hi));
++		else
++			seq_printf(m, " eth=%pM->%pM", h_source, h_dest);
++		seq_printf(m, " etype=%04x data=%08x"
+ 			      " vlan=%d,%d ib1=%08x ib2=%08x"
+ 			      " packets=%llu bytes=%llu\n",
+-			   h_source, h_dest, l2->etype, data,
++			   l2->etype, data,
+ 			   l2->vlan1, l2->vlan2, hwe->ib1, ib2,
+ 			   stats.packets, stats.bytes);
+ 	}
+@@ -288,6 +296,30 @@ static const struct file_operations airoha_ppe_debugfs_bind_rate_fops = {
+ 	.write = airoha_ppe_debugfs_bind_rate_write,
+ };
+ 
++static int airoha_ppe_debugfs_ipv6_show(struct seq_file *m, void *data)
++{
++	struct airoha_ppe *ppe = m->private;
++	unsigned int i;
++
++	seq_printf(m, "offered=%lld queued=%lld unbind_events=%lld bind_ok=%lld bind_error=%lld\n",
++		   atomic64_read(&ppe->ipv6_offered),
++		   atomic64_read(&ppe->ipv6_queued),
++		   atomic64_read(&ppe->ipv6_unbind),
++		   atomic64_read(&ppe->ipv6_bind),
++		   atomic64_read(&ppe->ipv6_bind_error));
++
++	mutex_lock(&flow_offload_mutex);
++	for (i = 0; i < ARRAY_SIZE(ppe->smac); i++)
++		if (ppe->smac[i].users)
++			seq_printf(m, "smac%u=%pM users=%u\n",
++				   i + AIROHA_PPE_SMAC_FIRST,
++				   ppe->smac[i].addr, ppe->smac[i].users);
++	mutex_unlock(&flow_offload_mutex);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_ipv6);
++
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ {
+ 	ppe->debugfs_dir = debugfs_create_dir("ppe", NULL);
+@@ -299,6 +331,8 @@ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ 			    &airoha_ppe_debugfs_foe_all_fops);
+ 	debugfs_create_file("bind", 0444, ppe->debugfs_dir, ppe,
+ 			    &airoha_ppe_debugfs_foe_bind_fops);
++	debugfs_create_file("ipv6", 0444, ppe->debugfs_dir, ppe,
++			    &airoha_ppe_debugfs_ipv6_fops);
+ 
+ 	return 0;
+ }

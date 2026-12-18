@@ -12,6 +12,8 @@
 - **一次只编一个机型**：自动从 `configs/an7581.config` 或
   `configs/an7583.config` 生成 `.config`，删除其他设备，只保留所选设备。
 - **产物可下载**：固件上传到 Artifact，编译日志和最终 `.config` 另外存档。
+- **按 SoC 注入 NPU/PPE 补丁**：选 `AN7581` 机型打 `931 + 932 + 933`，
+  选 `AN7583` 机型只打 `932`（规则见 [`patches/README.md`](patches/README.md)）。
 
 ## 支持的设备
 
@@ -45,8 +47,15 @@
 ```text
 .
 ├── .github/workflows/build_ponwrt.yml   # 云编译工作流
+├── patches/                             # NPU/PPE 补丁（按 SoC 注入）
+│   ├── 931-*.patch
+│   ├── 932-*.patch
+│   ├── 933-*.patch
+│   ├── sha256sums
+│   └── README.md
 ├── scripts/
 │   ├── select-device.sh                 # 设备映射 + 生成单设备 .config
+│   ├── apply-npu-patches.sh             # 按 SoC 注入 NPU/PPE 补丁
 │   └── verify-config.sh                 # defconfig 后校验只启用一个设备
 ├── diy.sh                               # 可选自定义（feeds 之后、defconfig 之前）
 └── README.md
@@ -75,7 +84,7 @@
    - `PonWrt-<profile>-<run_number>-<run_attempt>`：固件（`.itb` / `.bin` / `.tar` /
      `.sha256` / `profiles.json`）；
    - `PonWrt-logs-<run_number>-<run_attempt>`：`build.log`、最终 `.config`、
-     `feeds.conf.default`。
+     `feeds.conf.default`、`npu-patches-applied.txt`（本次注入的补丁清单）。
 
 ## 工作流做了什么
 
@@ -89,7 +98,12 @@
 2. **安装依赖**：使用 PonWrt README / 参考工作流中的完整依赖列表。
 3. **拉取源码**：`pbs05/ponwrt`，默认 `master`，浅克隆。
 4. **feeds**：`./scripts/feeds update -a && ./scripts/feeds install -a`。
-5. **生成单设备配置**
+5. **按 SoC 注入 NPU/PPE 补丁**
+   - `AN7581`（如 XG-040G-MD / TF、HG5382A、HG5585F、XG2010G、UNG00A 等）：
+     注入 `931 + 932 + 933`；
+   - `AN7583`（XG-040G-MF / MF-UBI）：只注入 `932`；
+   - 可用 `apply_npu_patches` 开关关闭，用于 A/B 对照。
+6. **生成单设备配置**
    - 用 `scripts/kconfig.pl` 合并 `configs/<soc>.config` 与官方
      `configs/release.config`（带上 release 包）；
    - 删除所有 `CONFIG_TARGET_DEVICE_*`，只追加所选设备的
